@@ -7,7 +7,9 @@
 # connection.yml picks the user and port matching the state of each host. The admin
 # sudo password is generated and saved in inventory/passwords.txt.
 # Order matters: repositories first (apt fails on enterprise repos without a
-# subscription), then users and keys, SSH hardening, root restriction, SSH port last.
+# subscription), then users and keys, key-only SSH, root restriction, SSH port, sshd
+# hardening (AllowUsers...; needs the final port), then web interface/API access.
+# API token secrets are saved in inventory/api_tokens.txt (plain text, temporary).
 
 - ansible.builtin.import_playbook: bootstrap/connection.yml
 - ansible.builtin.import_playbook: bootstrap/00-repositories.yml
@@ -16,3 +18,6 @@
 - ansible.builtin.import_playbook: bootstrap/03-ssh-key-only.yml
 - ansible.builtin.import_playbook: bootstrap/04-ssh-disable-root.yml
 - ansible.builtin.import_playbook: bootstrap/05-ssh-port.yml
+- ansible.builtin.import_playbook: bootstrap/06-ssh-hardening.yml
+- ansible.builtin.import_playbook: bootstrap/07-proxmox-access.yml
+- ansible.builtin.import_playbook: bootstrap/08-subscription-popup.yml

@@ -1,0 +1,65 @@
+---
+# Hide the "You do not have a valid subscription" popup of the web interface.
+# NOT an official Proxmox feature: it patches proxmoxlib.js (the check that decides
+# whether to show the popup). The paquet proxmox-widget-toolkit overwrites that file on
+# update, so an apt hook applies the patch again after every dpkg run.
+# The original file is saved once next to it (proxmoxlib.js.orig).
+# Undo: set hide_subscription_popup: false, run this playbook, then
+# apt reinstall proxmox-widget-toolkit.
+
+- name: Hide the subscription popup
+  hosts: proxmox
+  become: true
+
+  vars:
+    hide_subscription_popup: true
+    popup_script: /usr/local/sbin/pve-hide-subscription-popup
+    popup_hook: /etc/apt/apt.conf.d/99-hide-subscription-popup
+
+  tasks:
+    - name: Install the patch script
+      ansible.builtin.copy:
+        dest: "{{ popup_script }}"
+        mode: "0755"
+        content: |
+          #!/bin/sh
+          # Managed by Ansible. Usage: [--check]
+          # Exit: 0 patched / already patched, 1 not patched (--check), 2 pattern not found
+          F=/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js
+          OLD="res.data.status.toLowerCase() !== 'active'"
+          NEW="false"
+          [ -f "$F" ] || exit 2
+          if ! grep -qF "$OLD" "$F"; then
+            grep -qF "$NEW" "$F" && grep -q 'No valid subscription' "$F" && [ -f "$F.orig" ] && exit 0
+            echo "text to patch not found in proxmoxlib.js: this Proxmox version changed it" >&2
+            exit 2
+          fi
+          [ "$1" = "--check" ] && exit 1
+          [ -f "$F.orig" ] || cp -p "$F" "$F.orig"
+          sed -i "s/res\.data\.status\.toLowerCase() !== 'active'/false/" "$F"
+          systemctl try-restart pveproxy.service
+          echo patched
+      when: hide_subscription_popup
+
+    - name: Re-apply the patch after every apt run
+      ansible.builtin.copy:
+        dest: "{{ popup_hook }}"
+        mode: "0644"
+        content: |
+          // Managed by Ansible
+          DPkg::Post-Invoke { "{{ popup_script }} >/dev/null 2>&1 || true"; };
+      when: hide_subscription_popup
+
+    - name: Apply the patch
+      ansible.builtin.command: "{{ popup_script }}"
+      register: popup_patch
+      changed_when: popup_patch.stdout is search('patched')
+      failed_when: popup_patch.rc not in [0]
+      when: hide_subscription_popup
+
+    - name: Remove the hook and the script
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: ["{{ popup_hook }}", "{{ popup_script }}"]
+      when: not hide_subscription_popup

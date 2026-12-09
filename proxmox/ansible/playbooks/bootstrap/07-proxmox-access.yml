@@ -1,0 +1,153 @@
+---
+# Access to the Proxmox web interface and API, with pveum (the official CLI):
+#   - the admin user (admin_user, realm "pam") gets the Administrator role on "/"
+#   - an API user (api_user, realm "pve": no password, no Linux account) with a token
+#     (api_token_id), both holding api_role on "/". The token secret is shown by Proxmox
+#     only once: it is saved (TEMPORARY, plain text, mode 0600) in inventory/api_tokens.txt
+#   - root@pam is disabled, so root can no longer log in to the web interface.
+#     The root shell and pveum/pvesh run as root on the host keep working. To undo:
+#     pveum user modify root@pam --enable 1 (console), or disable_root_web_login: false
+# The admin must have the Administrator role BEFORE root is disabled: this is checked.
+# Second factor (TOTP / WebAuthn): to configure by hand in Datacenter > Permissions > Two Factor.
+# Required variables (inventory/group_vars/all): admin_user, api_user, api_token_id, api_role
+
+- name: Proxmox web interface and API access
+  hosts: proxmox
+  become: true
+
+  vars:
+    disable_root_web_login: true
+    pve_admin: "{{ admin_user }}@pam"
+    pve_api_user: "{{ api_user }}@pve"
+    pve_api_token: "{{ api_user }}@pve!{{ api_token_id }}"
+    api_tokens_file: "{{ inventory_dir }}/api_tokens.txt"
+    # Facts below are set from pveum (JSON): users, ACLs and the tokens of the API user
+    pve_userids: "{{ pve_users | map(attribute='userid') | list }}"
+    admin_has_role: "{{ pve_acls | selectattr('type', 'eq', 'user') | selectattr('ugid', 'eq', pve_admin)
+      | selectattr('roleid', 'eq', 'Administrator') | selectattr('path', 'eq', '/') | list | length > 0 }}"
+    api_user_has_role: "{{ pve_acls | selectattr('type', 'eq', 'user') | selectattr('ugid', 'eq', pve_api_user)
+      | selectattr('roleid', 'eq', api_role) | selectattr('path', 'eq', '/') | list | length > 0 }}"
+    api_token_has_role: "{{ pve_acls | selectattr('type', 'eq', 'token') | selectattr('ugid', 'eq', pve_api_token)
+      | selectattr('roleid', 'eq', api_role) | selectattr('path', 'eq', '/') | list | length > 0 }}"
+
+  pre_tasks:
+    - name: Check the variables
+      ansible.builtin.assert:
+        that:
+          - admin_user is defined
+          - api_user is defined
+          - api_token_id is defined
+          - api_role is defined
+          - api_user != admin_user
+        fail_msg: "admin_user, api_user, api_token_id and api_role are required, and the two users must differ"
+        quiet: true
+
+    - name: Check that the admin has a Linux account (the PAM realm uses it)
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ admin_user }}"
+
+  tasks:
+    - name: Read the Proxmox users and ACLs
+      ansible.builtin.command: "pveum {{ item }} list --output-format json"
+      loop: [user, acl]
+      register: pve_read
+      changed_when: false
+      check_mode: false
+
+    - name: Keep what Proxmox returned
+      ansible.builtin.set_fact:
+        pve_users: "{{ pve_read.results[0].stdout | from_json }}"
+        pve_acls: "{{ pve_read.results[1].stdout | from_json }}"
+
+    # --- Admin: web interface ----------------------------------------------
+    - name: Create the admin user in Proxmox
+      ansible.builtin.command: "pveum user add {{ pve_admin }} --comment 'Admin (Ansible)'"
+      when: pve_admin not in pve_userids
+
+    - name: Give the admin the Administrator role
+      ansible.builtin.command: "pveum acl modify / --users {{ pve_admin }} --roles Administrator"
+      when: not admin_has_role
+
+    # --- API user and token ------------------------------------------------
+    - name: Create the API user
+      ansible.builtin.command: "pveum user add {{ pve_api_user }} --comment 'API (Ansible)'"
+      when: pve_api_user not in pve_userids
+
+    - name: Read the tokens of the API user
+      ansible.builtin.command: "pveum user token list {{ pve_api_user }} --output-format json"
+      register: pve_tokens
+      changed_when: false
+      check_mode: false
+
+    - name: Create the API token (privilege separation on)
+      ansible.builtin.command: >-
+        pveum user token add {{ pve_api_user }} {{ api_token_id }}
+        --privsep 1 --comment 'Ansible' --output-format json
+      register: token_created
+      no_log: true
+      when: api_token_id not in (pve_tokens.stdout | from_json | map(attribute='tokenid') | list)
+
+    # TEMPORARY: one plain-text file on the machine running Ansible, until a proper
+    # secret store replaces it. One "<host> <token id>=<secret>" line per token.
+    - name: Save the token secret in the local file
+      ansible.builtin.lineinfile:
+        path: "{{ api_tokens_file }}"
+        regexp: "^{{ inventory_hostname | regex_escape }} {{ pve_api_token | regex_escape }}="
+        line: "{{ inventory_hostname }} {{ pve_api_token }}={{ (token_created.stdout | from_json).value }}"
+        create: true
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      throttle: 1   # one host at a time: they all write the same file
+      no_log: true
+      when: token_created is changed
+
+    - name: Look for the token in the local file
+      ansible.builtin.set_fact:
+        token_saved: "{{ lookup('ansible.builtin.file', api_tokens_file, errors='ignore') | default('', true)
+          is search('(?m)^' ~ (inventory_hostname | regex_escape) ~ ' ' ~ (pve_api_token | regex_escape) ~ '=.') }}"
+      no_log: true
+
+    - name: Warn about a token whose secret is lost
+      ansible.builtin.debug:
+        msg: >-
+          Token {{ pve_api_token }} exists but its secret is not in {{ api_tokens_file }}.
+          Proxmox shows it only once: delete the token (pveum user token remove
+          {{ pve_api_user }} {{ api_token_id }}) and run this playbook again.
+      when: not token_saved
+
+    - name: Give the API user its role
+      ansible.builtin.command: "pveum acl modify / --users {{ pve_api_user }} --roles {{ api_role }}"
+      when: not api_user_has_role
+
+    # With privilege separation the token only gets what it is granted itself
+    - name: Give the API token its role
+      ansible.builtin.command: "pveum acl modify / --tokens {{ pve_api_token }} --roles {{ api_role }}"
+      when: not api_token_has_role
+
+    # --- root: no more web interface ---------------------------------------
+    - name: Read the users and ACLs again
+      ansible.builtin.command: "pveum {{ item }} list --output-format json"
+      loop: [user, acl]
+      register: pve_read_again
+      changed_when: false
+      check_mode: false
+
+    - name: Keep what Proxmox returned
+      ansible.builtin.set_fact:
+        pve_users: "{{ pve_read_again.results[0].stdout | from_json }}"
+        pve_acls: "{{ pve_read_again.results[1].stdout | from_json }}"
+
+    - name: Abort unless the admin can replace root
+      ansible.builtin.assert:
+        that:
+          - admin_has_role
+          - pve_users | selectattr('userid', 'eq', pve_admin) | map(attribute='enable', default=1) | first != 0
+        fail_msg: "{{ pve_admin }} is missing, disabled or without the Administrator role: root is left as it is"
+        quiet: true
+      when: disable_root_web_login
+
+    - name: Set whether root@pam may log in
+      ansible.builtin.command: "pveum user modify root@pam --enable {{ 0 if disable_root_web_login else 1 }}"
+      when: (pve_users | selectattr('userid', 'eq', 'root@pam') | map(attribute='enable', default=1) | first != 0) == disable_root_web_login

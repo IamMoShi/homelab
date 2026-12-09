@@ -50,6 +50,12 @@ ansible-playbook playbooks/bootstrap.yml              # later runs
 
 The first play ([connection.yml](proxmox/ansible/playbooks/bootstrap/connection.yml)) checks the inventory variables and picks the SSH user and port matching the state of each host.
 
+After the SSH steps, [06-ssh-hardening.yml](proxmox/ansible/playbooks/bootstrap/06-ssh-hardening.yml) restricts sshd (`AllowUsers`, `MaxAuthTries 3`, `LoginGraceTime 30`, no X11 or agent forwarding) and rolls back if either user can no longer log in. `AllowTcpForwarding` is left alone: Proxmox clusters use SSH tunnels. Both users' keys must be loaded in `ssh-agent` if they have a passphrase.
+
+[07-proxmox-access.yml](proxmox/ansible/playbooks/bootstrap/07-proxmox-access.yml) uses `pveum` to give the admin user the web interface (Administrator role, `<admin>@pam`), create an API user in the `pve` realm with a token, and disable `root@pam` (set `disable_root_web_login: false` to undo; or `pveum user modify root@pam --enable 1` on the console). Token secrets are shown once by Proxmox and saved in `inventory/api_tokens.txt` (plain text, temporary). The second factor is configured by hand for now.
+
+[08-subscription-popup.yml](proxmox/ansible/playbooks/bootstrap/08-subscription-popup.yml) hides the "No valid subscription" popup by patching `proxmoxlib.js` (unofficial; an apt hook re-applies it after updates, the original is kept as `.orig`). Set `hide_subscription_popup: false` to remove the hook, then `apt reinstall proxmox-widget-toolkit`.
+
 ## Tests
 
 Scripts (no host needed), from `proxmox/ansible`:

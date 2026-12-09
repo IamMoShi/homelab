@@ -90,6 +90,24 @@
       failed_when: false
       check_mode: false
 
+    # --- Proxmox web interface and API --------------------------------------
+    - name: Read the Proxmox users and ACLs
+      ansible.builtin.command: "pveum {{ item }} list --output-format json"
+      loop: [user, acl]
+      register: pve_read
+      become: true
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the API tokens
+      ansible.builtin.command: "pveum user token list {{ api_user }}@pve --output-format json"
+      register: pve_tokens
+      become: true
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
     # --- Local passwords file ----------------------------------------------
     - name: Read the local passwords file
       ansible.builtin.set_fact:
@@ -108,6 +126,12 @@
         settings: "{{ sshd_settings.stdout_lines | map('regex_search', '^(\\S+) (.*)$', '\\1', '\\2') | select | list }}"
         sshd_ports: "{{ settings | selectattr('0', 'eq', 'port') | map(attribute='1') | map('int') | list }}"
         sshd: "{{ settings | rejectattr('0', 'eq', 'port') | community.general.dict }}"
+        sshd_users: "{{ settings | selectattr('0', 'eq', 'allowusers') | map(attribute='1') | sort | list }}"
+        expected_users: "{{ ([automation_user, admin_user] + (['root'] if root_ssh_login != 'no' else [])) | sort | list }}"
+        pve_users: "{{ (pve_read.results[0].stdout | default('[]', true) | from_json) if pve_read.results[0].rc == 0 else [] }}"
+        pve_acls: "{{ (pve_read.results[1].stdout | default('[]', true) | from_json) if pve_read.results[1].rc == 0 else [] }}"
+        pve_token_ids: "{{ (pve_tokens.stdout | default('[]', true) | from_json | map(attribute='tokenid') | list) if pve_tokens.rc == 0 else [] }}"
+        pve_roles: "{{ pve_acls | selectattr('path', 'eq', '/') | map(attribute='ugid') | zip(pve_acls | selectattr('path', 'eq', '/') | map(attribute='roleid')) | map('join', '=') | list }}"
         pve_sources: "{{ (sources['proxmox.sources'] | default('')) | b64decode }}"
         ceph_sources: "{{ (sources['ceph.sources'] | default('')) | b64decode }}"
         enterprise_sources: "{{ (sources['pve-enterprise.sources'] | default('')) | b64decode }}"
@@ -127,6 +151,15 @@
           "sshd: keyboard-interactive off": "{{ sshd['kbdinteractiveauthentication'] | default('') == 'no' }}"
           "sshd: public key authentication on": "{{ sshd['pubkeyauthentication'] | default('') == 'yes' }}"
           "sshd: root login is root_ssh_login": "{{ sshd['permitrootlogin'] | default('') in expected_root_login }}"
+          "sshd: AllowUsers is the expected users": "{{ sshd_users == expected_users }}"
+          "sshd: MaxAuthTries 3": "{{ sshd['maxauthtries'] | default('') == '3' }}"
+          "sshd: LoginGraceTime 30": "{{ sshd['logingracetime'] | default('') == '30' }}"
+          "sshd: X11 forwarding off": "{{ sshd['x11forwarding'] | default('') == 'no' }}"
+          "sshd: agent forwarding off": "{{ sshd['allowagentforwarding'] | default('') == 'no' }}"
+          "proxmox: admin is Administrator": "{{ (admin_user ~ '@pam=Administrator') in pve_roles }}"
+          "proxmox: API user exists with its role": "{{ (api_user ~ '@pve=' ~ api_role) in pve_roles }}"
+          "proxmox: API token exists with its role": "{{ api_token_id in pve_token_ids and (api_user ~ '@pve!' ~ api_token_id ~ '=' ~ api_role) in pve_roles }}"
+          "proxmox: root@pam disabled": "{{ (pve_users | selectattr('userid', 'eq', 'root@pam') | map(attribute='enable', default=1) | first | default(1)) == 0 }}"
           "port 22 closed": "{{ port_22 is skipped or port_22 is not failed }}"
           "repo: PVE no-subscription": "{{ pve_sources is search('pve-no-subscription') }}"
           "repo: Ceph no-subscription": "{{ ceph_sources is search('no-subscription') and ceph_sources is not search('enterprise') }}"

@@ -1,0 +1,113 @@
+---
+# Harden sshd for the accounts created by the bootstrap:
+#   AllowUsers             only the automation user and the admin user (and root when
+#                          root_ssh_login allows it: a Proxmox cluster needs it)
+#   MaxAuthTries 3         failed attempts per connection
+#   LoginGraceTime 30      seconds to authenticate
+#   X11Forwarding no, AllowAgentForwarding no
+# AllowTcpForwarding is left alone on purpose: Proxmox uses SSH tunnels between the
+# nodes of a cluster (VM migration, consoles).
+# Lockout-proof: once sshd is restarted, both users must still be able to log in on
+# ssh_port (tested from this machine); otherwise the change is rolled back.
+# Needs the SSH keys of both users, loaded in ssh-agent if they have a passphrase.
+# Required variables (inventory/group_vars/all): automation_user, admin_user, ssh_port,
+# root_ssh_login, automation_pubkey_file, admin_pubkey_file
+
+- name: Harden sshd
+  hosts: proxmox
+  become: true
+
+  vars:
+    ssh_allowed_users: "{{ [automation_user, admin_user] + (['root'] if root_ssh_login != 'no' else []) }}"
+    ssh_hardening_file: /etc/ssh/sshd_config.d/30-hardening.conf
+    # Private key of each pubkey file, for the login test
+    login_tests:
+      - {user: "{{ automation_user }}", key: "{{ automation_pubkey_file | regex_replace('\\.pub$', '') }}"}
+      - {user: "{{ admin_user }}", key: "{{ admin_pubkey_file | regex_replace('\\.pub$', '') }}"}
+
+  pre_tasks:
+    - name: Check that both users have an authorized key
+      ansible.builtin.stat:
+        path: "/home/{{ item }}/.ssh/authorized_keys"
+      loop: ["{{ automation_user }}", "{{ admin_user }}"]
+      register: users_keys
+
+    - name: Abort if a user has no key (it would be locked out)
+      ansible.builtin.assert:
+        that: users_keys.results | map(attribute='stat') | map(attribute='exists') | min
+        fail_msg: "A user has no authorized key: run 01-automation-user.yml and 02-admin-user.yml first"
+        quiet: true
+
+  tasks:
+    - name: Harden sshd
+      block:
+        # Drop-in read before the main config: the first value of a keyword wins
+        - name: Write the hardening settings
+          ansible.builtin.copy:
+            dest: "{{ ssh_hardening_file }}"
+            mode: "0644"
+            content: |
+              # Managed by Ansible
+              AllowUsers {{ ssh_allowed_users | join(' ') }}
+              MaxAuthTries 3
+              LoginGraceTime 30
+              X11Forwarding no
+              AllowAgentForwarding no
+          register: ssh_hardening
+          notify:
+            - Validate sshd config
+            - Restart sshd
+
+        - name: Apply now
+          ansible.builtin.meta: flush_handlers
+
+        # Tests authorization only, not the identity of the server: no host key check
+        - name: Check that both users can still log in on ssh_port
+          ansible.builtin.command:
+            argv:
+              - ssh
+              - -o
+              - BatchMode=yes
+              - -o
+              - ConnectTimeout=5
+              - -o
+              - StrictHostKeyChecking=no
+              - -o
+              - UserKnownHostsFile=/dev/null
+              - -o
+              - LogLevel=ERROR
+              - -o
+              - IdentitiesOnly=yes
+              - -i
+              - "{{ item.key }}"
+              - -p
+              - "{{ ssh_port | string }}"
+              - "{{ item.user }}@{{ ansible_host }}"
+              - "true"
+          loop: "{{ login_tests }}"
+          loop_control:
+            label: "{{ item.user }}"
+          delegate_to: localhost
+          become: false
+          changed_when: false
+          when: ssh_hardening is changed
+
+      rescue:
+        - name: Remove the hardening settings
+          ansible.builtin.file:
+            path: "{{ ssh_hardening_file }}"
+            state: absent
+
+        - name: Restart sshd without them
+          ansible.builtin.systemd:
+            name: ssh
+            state: restarted
+
+        - name: Report the rollback
+          ansible.builtin.fail:
+            msg: >-
+              {{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('failed') }}.
+              The hardening settings were removed and sshd restarted without them.
+
+  handlers:
+    - ansible.builtin.import_tasks: ../../handlers/sshd.yml
