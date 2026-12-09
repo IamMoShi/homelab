@@ -1,0 +1,74 @@
+---
+# First play of the bootstrap: check the hand-edited inventory, then pick how to connect,
+# so that bootstrap.yml can be run (and re-run) without any "-e" override:
+#   ssh_port answers                     -> inventory settings (automation user, ssh_port)
+#   automation key works on initial port -> automation user, initial_ssh_port
+#   otherwise (fresh host)               -> initial_ssh_user, initial_ssh_port (--ask-pass)
+# Nothing is changed on the host.
+# Required variables (inventory/group_vars/all): see the assert below.
+
+- name: Check the inventory and pick the SSH connection
+  hosts: proxmox
+  gather_facts: false
+
+  tasks:
+    - name: Check the inventory variables
+      ansible.builtin.assert:
+        that:
+          - ansible_host is defined
+          - automation_user is defined
+          - automation_pubkey_file is defined
+          - admin_user is defined
+          - admin_pubkey_file is defined
+          - admin_user != automation_user
+          - ssh_port is defined
+          - ssh_port | int > 1023 and ssh_port | int < 65536
+          - root_ssh_login is defined and root_ssh_login in ["no", "prohibit-password"]
+          - initial_ssh_user is defined
+          - initial_ssh_port is defined
+        fail_msg: "Missing or invalid inventory variable (see inventory.example/)"
+        quiet: true
+
+    # A failure here is expected on a host that is not bootstrapped yet
+    - name: Does sshd already answer on ssh_port?
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ssh_port | int }}"
+        search_regex: SSH-
+        timeout: 5
+      delegate_to: localhost
+      become: false
+      register: final_port
+      ignore_errors: true
+
+    - name: Can the automation user already log in on the initial port?
+      ansible.builtin.command:
+        argv:
+          - ssh
+          - -o
+          - BatchMode=yes
+          - -o
+          - ConnectTimeout=5
+          - -i
+          - "{{ ansible_ssh_private_key_file }}"
+          - -p
+          - "{{ initial_ssh_port | string }}"
+          - "{{ automation_user }}@{{ ansible_host }}"
+          - "true"
+      delegate_to: localhost
+      become: false
+      register: key_login
+      changed_when: false
+      failed_when: false
+      when: final_port is failed
+
+    # Facts take precedence over the inventory until the end of the run
+    - name: Use the initial connection settings
+      ansible.builtin.set_fact:
+        ansible_port: "{{ initial_ssh_port | int }}"
+        ansible_user: "{{ automation_user if key_login.rc == 0 else initial_ssh_user }}"
+      when: final_port is failed
+
+    - name: Show the connection used
+      ansible.builtin.debug:
+        msg: "Connecting as {{ ansible_user }} on port {{ ansible_port }}"

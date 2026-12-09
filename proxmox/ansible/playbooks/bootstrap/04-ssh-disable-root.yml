@@ -1,0 +1,45 @@
+---
+# Restrict root SSH login.
+#   "no"                : root can never log in over SSH (fine on a single node)
+#   "prohibit-password" : root can log in with a key only (required in a Proxmox cluster:
+#                         migration, replication and node-to-node operations use root SSH)
+# Run it after the automation user is ready.
+# Required variables (inventory/group_vars/all): automation_user, root_ssh_login
+
+- name: Restrict root SSH login
+  hosts: proxmox
+  become: true
+
+  pre_tasks:
+    - name: Check that automation user has an authorized key
+      ansible.builtin.stat:
+        path: "/home/{{ automation_user }}/.ssh/authorized_keys"
+      register: automation_keys
+
+    - name: Check that automation user has sudo rights
+      ansible.builtin.stat:
+        path: "/etc/sudoers.d/{{ automation_user }}"
+      register: automation_sudo
+
+    - name: Abort if automation user is not ready
+      ansible.builtin.assert:
+        that:
+          - automation_keys.stat.exists and automation_keys.stat.size > 0
+          - automation_sudo.stat.exists
+          - root_ssh_login in ["no", "prohibit-password"]
+        fail_msg: "Automation user not ready (run 01-automation-user.yml) or invalid root_ssh_login"
+
+  tasks:
+    - name: Set PermitRootLogin
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-root-login.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          PermitRootLogin {{ root_ssh_login }}
+      notify:
+        - Validate sshd config
+        - Restart sshd
+
+  handlers:
+    - ansible.builtin.import_tasks: ../../handlers/sshd.yml

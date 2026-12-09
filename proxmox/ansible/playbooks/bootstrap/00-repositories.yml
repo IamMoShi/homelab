@@ -1,0 +1,60 @@
+---
+# Switch Proxmox VE 9 (Debian 13 "trixie", deb822 .sources format) to the free
+# no-subscription repositories and disable the enterprise ones (which return
+# 401 Unauthorized without a subscription and make "apt update" fail).
+# Must run first: every other playbook installs packages.
+
+- name: Configure Proxmox no-subscription repositories
+  hosts: proxmox
+  become: true
+
+  vars:
+    # Ceph release shipped with Proxmox VE 9
+    ceph_release: squid
+
+  tasks:
+    - name: Check for enterprise repository file
+      ansible.builtin.stat:
+        path: /etc/apt/sources.list.d/pve-enterprise.sources
+      register: pve_enterprise
+
+    # Keep the file (managed by Proxmox packages) but mark it disabled
+    - name: Disable Proxmox VE enterprise repository
+      ansible.builtin.lineinfile:
+        path: /etc/apt/sources.list.d/pve-enterprise.sources
+        regexp: "^Enabled:"
+        line: "Enabled: no"
+      when: pve_enterprise.stat.exists
+      notify: Update apt cache
+
+    - name: Add Proxmox VE no-subscription repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/proxmox.sources
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          Types: deb
+          URIs: http://download.proxmox.com/debian/pve
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: pve-no-subscription
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+      notify: Update apt cache
+
+    # Default ceph.sources points to the enterprise Ceph repo: replace it
+    - name: Use Ceph no-subscription repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/ceph.sources
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          Types: deb
+          URIs: http://download.proxmox.com/debian/ceph-{{ ceph_release }}
+          Suites: {{ ansible_facts['distribution_release'] }}
+          Components: no-subscription
+          Signed-By: /usr/share/keyrings/proxmox-archive-keyring.gpg
+      notify: Update apt cache
+
+  handlers:
+    - name: Update apt cache
+      ansible.builtin.apt:
+        update_cache: true

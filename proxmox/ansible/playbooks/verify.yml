@@ -1,0 +1,140 @@
+---
+# Check that the bootstrap left the hosts in the expected state. Changes nothing
+# (except refreshing the apt package lists), so it can run at any time:
+#   ansible-playbook playbooks/verify.yml
+# Connects with the inventory settings only (automation user, key, ssh_port): if that
+# fails, the bootstrap is not finished. Every check runs, then the failures are listed.
+# Required variables (inventory/group_vars/all): the same as the bootstrap.
+
+- name: Verify the bootstrap
+  hosts: proxmox
+  become: false
+  gather_facts: false
+
+  vars:
+    passwords_file: "{{ inventory_dir }}/passwords.txt"
+    # sshd -T prints "without-password" for "prohibit-password"
+    expected_root_login: "{{ ['prohibit-password', 'without-password'] if root_ssh_login == 'prohibit-password' else ['no'] }}"
+
+  tasks:
+    # --- Connection --------------------------------------------------------
+    - name: Read the remote user
+      ansible.builtin.command: whoami
+      register: connected_user
+      changed_when: false
+      check_mode: false
+
+    - name: Read the remote user with sudo (must not ask for a password)
+      ansible.builtin.command: whoami
+      become: true
+      register: sudo_user
+      changed_when: false
+      check_mode: false
+
+    # --- Users -------------------------------------------------------------
+    - name: Read the accounts
+      ansible.builtin.getent:
+        database: "{{ item }}"
+      loop: [passwd, shadow, group]
+      become: true
+
+    - name: Read the authorized keys
+      ansible.builtin.slurp:
+        src: "/home/{{ item }}/.ssh/authorized_keys"
+      loop: ["{{ automation_user }}", "{{ admin_user }}"]
+      register: authorized_keys
+      become: true
+      failed_when: false
+
+    - name: Read the sudoers file of the automation user
+      ansible.builtin.slurp:
+        src: "/etc/sudoers.d/{{ automation_user }}"
+      register: automation_sudoers
+      become: true
+      failed_when: false
+
+    # --- SSH server --------------------------------------------------------
+    - name: Read the effective sshd settings
+      ansible.builtin.command: sshd -T
+      register: sshd_settings
+      become: true
+      changed_when: false
+      check_mode: false
+
+    - name: Is port 22 closed? (skipped when ssh_port is 22)
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 22
+        state: stopped
+        timeout: 5
+      delegate_to: localhost
+      register: port_22
+      ignore_errors: true  # a failure means port 22 is open: reported below
+      when: ssh_port | int != 22
+
+    # --- Repositories ------------------------------------------------------
+    - name: Read the APT sources
+      ansible.builtin.slurp:
+        src: "/etc/apt/sources.list.d/{{ item }}"
+      loop: [proxmox.sources, ceph.sources, pve-enterprise.sources]
+      register: apt_sources
+      become: true
+      failed_when: false
+
+    # Refreshes the package lists: an enterprise repository left enabled fails here (401)
+    - name: Refresh the package lists
+      ansible.builtin.command: apt-get update
+      register: apt_update
+      become: true
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    # --- Local passwords file ----------------------------------------------
+    - name: Read the local passwords file
+      ansible.builtin.set_fact:
+        password_lines: "{{ lookup('ansible.builtin.file', passwords_file, errors='ignore') | default('', true) }}"
+      no_log: true
+
+    # --- Verdict -----------------------------------------------------------
+    - name: List the failed checks
+      ansible.builtin.set_fact:
+        failed_checks: "{{ checks | dict2items | rejectattr('value') | map(attribute='key') | list }}"
+      vars:
+        # {item: content}; a file that could not be read gives ""
+        keys: "{{ dict(authorized_keys.results | map(attribute='item') | zip(authorized_keys.results | map(attribute='content', default=''))) }}"
+        sources: "{{ dict(apt_sources.results | map(attribute='item') | zip(apt_sources.results | map(attribute='content', default=''))) }}"
+        # "key value" lines of sshd -T, as [key, value] pairs
+        settings: "{{ sshd_settings.stdout_lines | map('regex_search', '^(\\S+) (.*)$', '\\1', '\\2') | select | list }}"
+        sshd_ports: "{{ settings | selectattr('0', 'eq', 'port') | map(attribute='1') | map('int') | list }}"
+        sshd: "{{ settings | rejectattr('0', 'eq', 'port') | community.general.dict }}"
+        pve_sources: "{{ (sources['proxmox.sources'] | default('')) | b64decode }}"
+        ceph_sources: "{{ (sources['ceph.sources'] | default('')) | b64decode }}"
+        enterprise_sources: "{{ (sources['pve-enterprise.sources'] | default('')) | b64decode }}"
+        checks:
+          "connected as the automation user": "{{ connected_user.stdout == automation_user }}"
+          "sudo works without a password": "{{ sudo_user.stdout == 'root' }}"
+          "automation user: password locked": "{{ (ansible_facts['getent_shadow'][automation_user][0] | default('')) is match('[!*]') }}"
+          "automation user: SSH key authorized": "{{ lookup('ansible.builtin.file', automation_pubkey_file) in (keys[automation_user] | default('') | b64decode) }}"
+          "automation user: passwordless sudo": "{{ ((automation_sudoers.content | default('')) | b64decode) is search(automation_user ~ ' ALL=\\(ALL\\) NOPASSWD:ALL') }}"
+          "admin user: exists": "{{ admin_user in ansible_facts['getent_passwd'] }}"
+          "admin user: in the sudo group": "{{ admin_user in (ansible_facts['getent_group']['sudo'][2] | default('')).split(',') }}"
+          "admin user: password set": "{{ (ansible_facts['getent_shadow'][admin_user][0] | default('')) is match('\\$') }}"
+          "admin user: SSH key authorized": "{{ lookup('ansible.builtin.file', admin_pubkey_file) in (keys[admin_user] | default('') | b64decode) }}"
+          "admin user: password in passwords.txt": "{{ password_lines is search('(?m)^' ~ (inventory_hostname | regex_escape) ~ ' ' ~ (admin_user | regex_escape) ~ '=.') }}"
+          "sshd: listens on ssh_port only": "{{ sshd_ports == [ssh_port | int] }}"
+          "sshd: password authentication off": "{{ sshd['passwordauthentication'] | default('') == 'no' }}"
+          "sshd: keyboard-interactive off": "{{ sshd['kbdinteractiveauthentication'] | default('') == 'no' }}"
+          "sshd: public key authentication on": "{{ sshd['pubkeyauthentication'] | default('') == 'yes' }}"
+          "sshd: root login is root_ssh_login": "{{ sshd['permitrootlogin'] | default('') in expected_root_login }}"
+          "port 22 closed": "{{ port_22 is skipped or port_22 is not failed }}"
+          "repo: PVE no-subscription": "{{ pve_sources is search('pve-no-subscription') }}"
+          "repo: Ceph no-subscription": "{{ ceph_sources is search('no-subscription') and ceph_sources is not search('enterprise') }}"
+          "repo: PVE enterprise disabled": "{{ enterprise_sources == '' or enterprise_sources is search('(?m)^Enabled: no') }}"
+          "repo: apt-get update without error": "{{ apt_update.rc == 0 and apt_update.stderr is not search('(?m)^(E|W):') }}"
+
+    - name: Report
+      ansible.builtin.assert:
+        that: failed_checks | length == 0
+        fail_msg: "Failed checks: {{ failed_checks | join(', ') }}"
+        success_msg: "All checks passed"

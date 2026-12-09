@@ -1,0 +1,7 @@
+proxmox/ansible/inventory/*
+.trash/*
+__pycache__/
+.pytest_cache/
+# Obsidian: share the settings, not the local state or third-party plugin bundles
+.obsidian/workspace.json
+.obsidian/plugins/

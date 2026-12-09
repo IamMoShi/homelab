@@ -1,0 +1,64 @@
+---
+# Move sshd to ssh_port (random, outside the ports used by Proxmox).
+# Lockout-proof: the new port is opened NEXT TO the current ones, checked from this
+# machine, and only then the old ports are closed. If the new port does not answer,
+# the play fails with the old ports still open.
+# Run it last: Ansible keeps its current connection until the end of the run, then
+# the inventory (ansible_port: ssh_port) takes over.
+# Required variables (inventory/group_vars/all): ssh_port
+# If a firewall sits in front of the host (Proxmox firewall, router), open ssh_port first.
+
+- name: Change the SSH port
+  hosts: proxmox
+  become: true
+
+  tasks:
+    - name: Read the ports sshd listens on
+      ansible.builtin.command: sshd -T
+      register: sshd_config
+      changed_when: false
+
+    - name: Keep the list of current ports
+      ansible.builtin.set_fact:
+        sshd_ports: "{{ sshd_config.stdout_lines | select('match', '^port ') | map('regex_replace', '^port ', '') | map('int') | list }}"
+
+    - name: Open the new port next to the current ones
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-port.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible (transition: old and new ports)
+          {% for port in (sshd_ports + [ssh_port | int]) | unique %}
+          Port {{ port }}
+          {% endfor %}
+      when: ssh_port | int not in sshd_ports
+      notify:
+        - Validate sshd config
+        - Restart sshd
+
+    - name: Apply now
+      ansible.builtin.meta: flush_handlers
+
+    # From this machine, not from the host: proves the port is reachable and is sshd
+    - name: Check that sshd answers on the new port
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: "{{ ssh_port | int }}"
+        search_regex: SSH-
+        timeout: 30
+      delegate_to: localhost
+      become: false
+
+    - name: Close the old ports
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/10-port.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          Port {{ ssh_port | int }}
+      notify:
+        - Validate sshd config
+        - Restart sshd
+
+  handlers:
+    - ansible.builtin.import_tasks: ../../handlers/sshd.yml

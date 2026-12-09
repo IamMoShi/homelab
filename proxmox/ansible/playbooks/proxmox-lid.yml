@@ -1,0 +1,81 @@
+---
+# Proxmox on a laptop: closing the lid turns the screen off while the server keeps running.
+# Usage: ansible-playbook playbooks/proxmox-lid.yml
+
+- name: Configure lid close behavior on Proxmox
+  hosts: proxmox
+  become: true
+
+  vars:
+    # Delay (seconds) before blanking the screen, in case the driver turns it back on
+    lid_blank_delay: 0
+
+  tasks:
+    # Prevent suspend/poweroff when the lid is closed (battery, AC and docked)
+    - name: Ignore lid switch in systemd-logind
+      ansible.builtin.lineinfile:
+        path: /etc/systemd/logind.conf
+        regexp: "^#?{{ item }}="
+        line: "{{ item }}=ignore"
+      loop:
+        - HandleLidSwitch
+        - HandleLidSwitchExternalPower
+        - HandleLidSwitchDocked
+      notify: Restart systemd-logind
+
+    # acpid listens for lid events and runs our script
+    - name: Install acpid
+      ansible.builtin.apt:
+        name: acpid
+        state: present
+        update_cache: true
+
+    # %e passes the event (e.g. "button/lid LID close") to the script as arguments
+    - name: Create acpid lid event rule
+      ansible.builtin.copy:
+        dest: /etc/acpi/events/lid
+        mode: "0644"
+        content: |
+          event=button/lid.*
+          action=/etc/acpi/lid.sh %e
+      notify: Restart acpid
+
+    # fb0/blank: 4 = powerdown (screen + backlight off), 0 = unblank
+    # Lowering amdgpu brightness to 0 is not enough, hence the framebuffer blank
+    - name: Create screen blanking script
+      ansible.builtin.copy:
+        dest: /etc/acpi/lid.sh
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          case "$*" in
+            *close*)
+              sleep {{ lid_blank_delay }}
+              # Turn off the display
+              echo 4 > /sys/class/graphics/fb0/blank
+              # Turn off keyboard backlight if available
+              for k in /sys/class/leds/*kbd_backlight*; do echo 0 > "$k/brightness"; done 2>/dev/null
+              ;;
+            *open*)
+              # Turn the display back on
+              echo 0 > /sys/class/graphics/fb0/blank
+              ;;
+          esac
+      notify: Restart acpid
+
+    - name: Enable and start acpid
+      ansible.builtin.systemd:
+        name: acpid
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart systemd-logind
+      ansible.builtin.systemd:
+        name: systemd-logind
+        state: restarted
+
+    - name: Restart acpid
+      ansible.builtin.systemd:
+        name: acpid
+        state: restarted

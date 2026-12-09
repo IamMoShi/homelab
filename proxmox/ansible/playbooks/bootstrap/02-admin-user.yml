@@ -1,0 +1,65 @@
+---
+# Create the human admin user (SSH key login, sudo with password).
+# Required variables (inventory/group_vars/all): admin_user, admin_pubkey_file
+# The sudo password is generated at random when the user is created, hashed before
+# being sent to the host, and saved (TEMPORARY, plain text, mode 0600) in
+# inventory/passwords.txt, git-ignored. Never printed.
+# If the user already exists, nothing is generated and its password is left untouched.
+
+- name: Create admin user
+  hosts: proxmox
+  become: true
+
+  tasks:
+    - name: Install sudo
+      ansible.builtin.apt:
+        name: sudo
+        state: present
+
+    - name: Look for an existing admin user
+      ansible.builtin.getent:
+        database: passwd
+        key: "{{ admin_user }}"
+        fail_key: false
+
+    # set_fact: a lookup is re-evaluated on every use, a fact is drawn only once.
+    # "/dev/null" tells the password lookup not to store the value anywhere.
+    - name: Generate the admin password
+      ansible.builtin.set_fact:
+        admin_password: "{{ lookup('ansible.builtin.password', '/dev/null length=24 chars=ascii_letters,digits') }}"
+      when: ansible_facts['getent_passwd'][admin_user] is none
+      no_log: true
+
+    # Member of the "sudo" group: sudo works but asks for the password
+    - name: Create admin user
+      ansible.builtin.user:
+        name: "{{ admin_user }}"
+        shell: /bin/bash
+        create_home: true
+        groups: sudo
+        append: true
+        password: "{{ (admin_password | password_hash('sha512')) if admin_password is defined else omit }}"
+        update_password: on_create   # keep idempotent: don't change it on every run
+      no_log: true
+
+    - name: Authorize SSH key for admin user
+      ansible.posix.authorized_key:
+        user: "{{ admin_user }}"
+        key: "{{ lookup('file', admin_pubkey_file) }}"
+        exclusive: true
+
+    # TEMPORARY: one plain-text file on the machine running Ansible, until a proper
+    # secret store replaces it. One "<host> <user>=<password>" line per account.
+    # inventory/ is git-ignored and watched by the pre-commit hook.
+    - name: Save the admin password in the local passwords file
+      ansible.builtin.lineinfile:
+        path: "{{ inventory_dir }}/passwords.txt"
+        regexp: "^{{ inventory_hostname }} {{ admin_user }}="
+        line: "{{ inventory_hostname }} {{ admin_user }}={{ admin_password }}"
+        create: true
+        mode: "0600"
+      delegate_to: localhost
+      become: false
+      throttle: 1   # one host at a time: they all write the same file
+      no_log: true
+      when: admin_password is defined

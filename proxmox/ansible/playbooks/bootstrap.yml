@@ -1,0 +1,18 @@
+---
+# Full bootstrap of the hosts of the "proxmox" group. Everything comes from inventory/.
+#   First run (fresh host, asks for the root password):
+#     ansible-playbook playbooks/bootstrap.yml --ask-pass
+#   Later runs:
+#     ansible-playbook playbooks/bootstrap.yml
+# connection.yml picks the user and port matching the state of each host. The admin
+# sudo password is generated and saved in inventory/passwords.txt.
+# Order matters: repositories first (apt fails on enterprise repos without a
+# subscription), then users and keys, SSH hardening, root restriction, SSH port last.
+
+- ansible.builtin.import_playbook: bootstrap/connection.yml
+- ansible.builtin.import_playbook: bootstrap/00-repositories.yml
+- ansible.builtin.import_playbook: bootstrap/01-automation-user.yml
+- ansible.builtin.import_playbook: bootstrap/02-admin-user.yml
+- ansible.builtin.import_playbook: bootstrap/03-ssh-key-only.yml
+- ansible.builtin.import_playbook: bootstrap/04-ssh-disable-root.yml
+- ansible.builtin.import_playbook: bootstrap/05-ssh-port.yml

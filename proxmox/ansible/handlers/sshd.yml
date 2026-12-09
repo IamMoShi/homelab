@@ -1,0 +1,11 @@
+---
+# Shared SSH handlers. Validation runs first: sshd is never restarted with a broken config.
+
+- name: Validate sshd config
+  ansible.builtin.command: sshd -t
+  changed_when: false
+
+- name: Restart sshd
+  ansible.builtin.systemd:
+    name: ssh
+    state: restarted

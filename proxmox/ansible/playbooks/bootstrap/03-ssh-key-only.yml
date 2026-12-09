@@ -1,0 +1,37 @@
+---
+# Disable SSH password authentication: only SSH keys are accepted.
+# Refuses to run if the automation user has no authorized key (avoids lockout).
+# Required variables (inventory/group_vars/all): automation_user
+
+- name: Allow SSH key authentication only
+  hosts: proxmox
+  become: true
+
+  pre_tasks:
+    - name: Check that automation user has an authorized key
+      ansible.builtin.stat:
+        path: "/home/{{ automation_user }}/.ssh/authorized_keys"
+      register: automation_keys
+
+    - name: Abort if no key is installed
+      ansible.builtin.assert:
+        that: automation_keys.stat.exists and automation_keys.stat.size > 0
+        fail_msg: "Automation user has no SSH key: run 01-automation-user.yml first"
+
+  tasks:
+    # Drop-in file: Debian reads /etc/ssh/sshd_config.d/*.conf before the main config
+    - name: Disable password and keyboard-interactive authentication
+      ansible.builtin.copy:
+        dest: /etc/ssh/sshd_config.d/20-key-only.conf
+        mode: "0644"
+        content: |
+          # Managed by Ansible
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PubkeyAuthentication yes
+      notify:
+        - Validate sshd config
+        - Restart sshd
+
+  handlers:
+    - ansible.builtin.import_tasks: ../../handlers/sshd.yml

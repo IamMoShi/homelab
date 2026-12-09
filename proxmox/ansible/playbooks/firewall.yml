@@ -1,0 +1,199 @@
+---
+# Proxmox firewall (pve-firewall), managed through the Proxmox API with pvesh, the
+# official CLI (the same calls as the web UI: Datacenter > Firewall). No ufw, no
+# hand-written iptables, no direct edit of /etc/pve.
+#   ansible-playbook playbooks/firewall.yml
+# Datacenter level: inbound DROP by default, outbound ACCEPT. Allowed from lan_network
+# only: SSH (ssh_port), web UI (8006) and ping. Add your own rules with
+# firewall_extra_rules, same keys as firewall_base_rules (pvesh option names), e.g.
+#   - {type: in, action: ACCEPT, source: "{{ lan_network }}", proto: tcp, dport: 3000, comment: App}
+# The host level is enabled by default once the datacenter level is on; guests need
+# "Firewall" ticked on their network card.
+# Required variables (inventory/group_vars/all): ssh_port, lan_network
+#
+# The datacenter rules are OWNED by Ansible: a rule added by hand is removed on the
+# next run. Nothing is touched when the rules and options already match and the
+# service is running.
+# Lockout-proof: a systemd timer on the host switches the firewall off after 3 minutes
+# unless this machine could still reach ssh_port and 8006 once the changes were applied.
+# On a failure, wait for the timer, then fix the rules and run it again.
+
+- name: Proxmox firewall
+  hosts: proxmox
+  become: true
+
+  vars:
+    firewall_options:
+      enable: 1
+      policy_in: DROP
+      policy_out: ACCEPT
+    firewall_base_rules:
+      - {type: in, action: ACCEPT, source: "{{ lan_network }}", proto: tcp, dport: "{{ ssh_port }}", comment: SSH}
+      - {type: in, action: ACCEPT, source: "{{ lan_network }}", proto: tcp, dport: 8006, comment: Web UI}
+      - {type: in, action: ACCEPT, source: "{{ lan_network }}", proto: icmp, comment: ping}
+    firewall_extra_rules: []
+    firewall_rules: "{{ firewall_base_rules + firewall_extra_rules }}"
+    # pvesh options a rule may use (anything else is refused before any change)
+    firewall_rule_keys: [type, action, source, dest, proto, dport, sport, comment, macro, iface, log]
+    # Fields compared between the wanted rules and the rules read from Proxmox
+    firewall_compared_keys: [type, action, source, dest, proto, dport, sport, comment, macro, iface]
+    # One "key=value|..." line per rule, in order: same signature = same rules.
+    # firewall_read_rules / firewall_read_options are facts set from pvesh below.
+    firewall_wanted_signature: |-
+      {% for rule in firewall_rules %}{% for key in firewall_compared_keys %}{{ key }}={{ rule[key] | default('') }}|{% endfor %}enable=1
+      {% endfor %}
+    firewall_read_signature: |-
+      {% for rule in firewall_read_rules | sort(attribute='pos') %}{% for key in firewall_compared_keys %}{{ key }}={{ rule[key] | default('') }}|{% endfor %}enable={{ rule.enable | default(0) }}
+      {% endfor %}
+    # Options not returned by Proxmox are at their default ("enable" is off by default)
+    firewall_read_options_full: "{{ dict(firewall_options.keys() | zip(firewall_options.keys() | map('regex_replace', '.*', ''))) | combine({'enable': 0}, firewall_read_options) }}"
+
+  pre_tasks:
+    - name: Check the variables
+      ansible.builtin.assert:
+        that:
+          - ssh_port is defined
+          - lan_network is defined
+          - firewall_rules | map('dict2items') | flatten | map(attribute='key') | difference(firewall_rule_keys) | length == 0
+          - firewall_rules | rejectattr('type', 'defined') | list | length == 0
+          - firewall_rules | rejectattr('action', 'defined') | list | length == 0
+        fail_msg: >-
+          ssh_port and lan_network are required (inventory/group_vars/all), and every rule
+          needs type and action, with keys among {{ firewall_rule_keys | join(', ') }}
+
+  tasks:
+    - name: Read the datacenter firewall options
+      ansible.builtin.command: pvesh get /cluster/firewall/options --output-format json
+      register: current_options
+      changed_when: false
+      check_mode: false
+
+    - name: Read the datacenter firewall rules
+      ansible.builtin.command: pvesh get /cluster/firewall/rules --output-format json
+      register: current_rules
+      changed_when: false
+      check_mode: false
+
+    # Rules and options can match while the service is stopped (by the dead man's
+    # switch of an earlier run, or by hand): then nothing is enforced
+    - name: Read the firewall service state
+      ansible.builtin.command: systemctl is-active pve-firewall
+      register: firewall_service
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Keep what Proxmox returned
+      ansible.builtin.set_fact:
+        firewall_read_options: "{{ current_options.stdout | from_json }}"
+        firewall_read_rules: "{{ current_rules.stdout | from_json }}"
+
+    # set_fact evaluates now: the result stays the same after the changes below
+    - name: Compare with the wanted state
+      ansible.builtin.set_fact:
+        firewall_rules_differ: "{{ firewall_read_signature != firewall_wanted_signature }}"
+        firewall_options_differ: "{{ firewall_options.keys() | map('extract', firewall_read_options_full) | map('string') | list
+          != firewall_options.values() | map('string') | list }}"
+        firewall_service_down: "{{ firewall_service.stdout != 'active' }}"
+
+    - name: Apply the changes
+      when: firewall_rules_differ or firewall_options_differ or firewall_service_down
+      block:
+        # A timer left by a previous run that stopped early is replaced
+        - name: Arm the dead man's switch (firewall off in 3 minutes)
+          ansible.builtin.shell: >-
+            systemctl stop pve-fw-rollback.timer 2>/dev/null;
+            systemd-run --collect --unit=pve-fw-rollback --on-active=180
+            systemctl stop pve-firewall
+
+        - name: Start the firewall service
+          ansible.builtin.systemd:
+            name: pve-firewall
+            state: started
+            enabled: true
+
+        - name: Mark the firewall as being changed
+          ansible.builtin.set_fact:
+            firewall_touched: true
+
+        # Highest position first: deleting a rule shifts the ones below it
+        - name: Remove the current rules
+          ansible.builtin.command: "pvesh delete /cluster/firewall/rules/{{ item.pos }}"
+          loop: "{{ current_rules.stdout | from_json | sort(attribute='pos', reverse=true) }}"
+          loop_control:
+            label: "{{ item.pos }} {{ item.comment | default('') }}"
+          when: firewall_rules_differ
+
+        # A new rule goes to the top of the list: create them in reverse order
+        - name: Create the rules
+          ansible.builtin.command: >-
+            pvesh create /cluster/firewall/rules --enable 1
+            {% for key, value in item.items() %} --{{ key }} {{ value | string | quote }}{% endfor %}
+          loop: "{{ firewall_rules | reverse | list }}"
+          loop_control:
+            label: "{{ item.comment | default(item.action ~ ' ' ~ item.type) }}"
+          when: firewall_rules_differ
+
+        - name: Set the firewall options
+          ansible.builtin.command: >-
+            pvesh set /cluster/firewall/options
+            {% for key, value in firewall_options.items() %} --{{ key }} {{ value | string | quote }}{% endfor %}
+          when: firewall_options_differ
+
+        - name: Read the rules and options back
+          ansible.builtin.command: "pvesh get /cluster/firewall/{{ item }} --output-format json"
+          loop: [rules, options]
+          register: read_back
+          changed_when: false
+
+        - name: Keep what Proxmox returned
+          ansible.builtin.set_fact:
+            firewall_read_rules: "{{ read_back.results[0].stdout | from_json }}"
+            firewall_read_options: "{{ read_back.results[1].stdout | from_json }}"
+
+        - name: Check that Proxmox holds the wanted rules (in order) and options
+          ansible.builtin.assert:
+            that:
+              - firewall_read_signature == firewall_wanted_signature
+              - firewall_options.keys() | map('extract', firewall_read_options_full) | map('string') | list
+                == firewall_options.values() | map('string') | list
+            fail_msg: "What Proxmox returns differs from the wanted rules or options"
+            quiet: true
+
+        - name: Apply the rules now
+          ansible.builtin.systemd:
+            name: pve-firewall
+            state: restarted
+
+        - name: Check that the firewall is enabled and running
+          ansible.builtin.command: pve-firewall status
+          register: firewall_status
+          changed_when: false
+          failed_when: firewall_status.stdout is not search('enabled/running')
+
+        # From this machine: proves the rules let us in
+        - name: Check that SSH and the web UI are still reachable
+          ansible.builtin.wait_for:
+            host: "{{ ansible_host }}"
+            port: "{{ item }}"
+            timeout: 30
+          loop: ["{{ ssh_port | int }}", 8006]
+          delegate_to: localhost
+          become: false
+
+        - name: Disarm the dead man's switch
+          ansible.builtin.command: systemctl stop pve-fw-rollback.timer
+
+      rescue:
+        # Nothing was changed yet: the switch would only stop the service
+        - name: Disarm the dead man's switch (nothing was changed)
+          ansible.builtin.command: systemctl stop pve-fw-rollback.timer
+          failed_when: false
+          when: not (firewall_touched | default(false))
+
+        - name: Report the failure
+          ansible.builtin.fail:
+            msg: >-
+              {{ ansible_failed_task.name }}: {{ ansible_failed_result.msg | default('failed') }}.
+              {{ 'The firewall switches itself off within 3 minutes.' if (firewall_touched | default(false))
+                 else 'Nothing was changed.' }}

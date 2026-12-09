@@ -1,0 +1,38 @@
+---
+# Create the automation user (SSH key only, passwordless sudo).
+# Required variables (inventory/group_vars/all): automation_user, automation_pubkey_file
+
+- name: Create automation user
+  hosts: proxmox
+  become: true
+
+  tasks:
+    # sudo is not installed by default on Proxmox
+    - name: Install sudo
+      ansible.builtin.apt:
+        name: sudo
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create automation user
+      ansible.builtin.user:
+        name: "{{ automation_user }}"
+        shell: /bin/bash
+        create_home: true
+        password: "!"          # locked password: SSH key login only
+
+    - name: Authorize SSH key for automation user
+      ansible.posix.authorized_key:
+        user: "{{ automation_user }}"
+        key: "{{ lookup('file', automation_pubkey_file) }}"
+        exclusive: true
+
+    # Passwordless sudo is required: Ansible cannot restrict sudo to specific commands
+    # validate ensures a broken sudoers file never gets written
+    - name: Grant passwordless sudo to automation user
+      ansible.builtin.copy:
+        dest: "/etc/sudoers.d/{{ automation_user }}"
+        mode: "0440"
+        content: "{{ automation_user }} ALL=(ALL) NOPASSWD:ALL\n"
+        validate: "visudo -cf %s"
