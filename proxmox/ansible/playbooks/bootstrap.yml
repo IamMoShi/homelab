@@ -21,3 +21,4 @@
 - ansible.builtin.import_playbook: bootstrap/06-ssh-hardening.yml
 - ansible.builtin.import_playbook: bootstrap/07-proxmox-access.yml
 - ansible.builtin.import_playbook: bootstrap/08-subscription-popup.yml
+- ansible.builtin.import_playbook: bootstrap/09-auto-updates.yml

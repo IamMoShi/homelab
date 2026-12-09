@@ -56,6 +56,8 @@ After the SSH steps, [06-ssh-hardening.yml](proxmox/ansible/playbooks/bootstrap/
 
 [08-subscription-popup.yml](proxmox/ansible/playbooks/bootstrap/08-subscription-popup.yml) hides the "No valid subscription" popup by patching `proxmoxlib.js` (unofficial; an apt hook re-applies it after updates, the original is kept as `.orig`). Set `hide_subscription_popup: false` to remove the hook, then `apt reinstall proxmox-widget-toolkit`.
 
+[09-auto-updates.yml](proxmox/ansible/playbooks/bootstrap/09-auto-updates.yml) installs `unattended-upgrades`: every day the package lists are refreshed and Debian, Debian-Security and Proxmox packages are upgraded. There is no automatic reboot: `/var/run/reboot-required` tells when one is waiting. Logs: `/var/log/unattended-upgrades/`.
+
 ## Tests
 
 Scripts (no host needed), from `proxmox/ansible`:

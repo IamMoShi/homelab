@@ -1,0 +1,74 @@
+---
+# Daily automatic updates with unattended-upgrades (the apt-daily timers of systemd):
+#   - Debian and Debian-Security packages (default origins of the package)
+#   - Proxmox packages (pve-no-subscription repository), added here
+# No automatic reboot: a new kernel or a new pve-manager takes effect at the next reboot
+# you choose. /var/run/reboot-required tells when one is waiting.
+# Options: set auto_updates_proxmox: false to keep Proxmox packages for manual upgrades
+# (apt dist-upgrade), auto_updates: false to remove the configuration.
+
+- name: Daily automatic updates
+  hosts: proxmox
+  become: true
+
+  vars:
+    auto_updates: true
+    auto_updates_proxmox: true
+
+  tasks:
+    - name: Install unattended-upgrades
+      ansible.builtin.apt:
+        name: unattended-upgrades
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+      when: auto_updates
+
+    - name: Update the package lists and run unattended-upgrades every day
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        mode: "0644"
+        content: |
+          // Managed by Ansible
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+          APT::Periodic::AutocleanInterval "7";
+      when: auto_updates
+
+    - name: Configure what is upgraded
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/52homelab-unattended-upgrades
+        mode: "0644"
+        content: |
+          // Managed by Ansible
+          {% if auto_updates_proxmox %}
+          Unattended-Upgrade::Origins-Pattern:: "origin=Proxmox,codename=${distro_codename}";
+          {% endif %}
+          // Keep the local configuration files on conflict, never ask
+          Dpkg::Options { "--force-confdef"; "--force-confold"; };
+          Unattended-Upgrade::Automatic-Reboot "false";
+          Unattended-Upgrade::Remove-Unused-Dependencies "false";
+      when: auto_updates
+
+    - name: Enable the daily timers
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop: [apt-daily.timer, apt-daily-upgrade.timer]
+      when: auto_updates
+
+    - name: Check the configuration
+      ansible.builtin.command: unattended-upgrade --dry-run
+      changed_when: false
+      check_mode: false
+      when: auto_updates
+
+    - name: Remove the configuration
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/apt/apt.conf.d/52homelab-unattended-upgrades
+        - /etc/apt/apt.conf.d/20auto-upgrades
+      when: not auto_updates
